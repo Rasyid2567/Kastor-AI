@@ -1,5 +1,29 @@
-import path from 'path';
-import { fileURLToPath } from 'url';
+/**
+ * ============================================================================
+ * 🗂️ NAMA FILE : database/schema.js
+ * 📦 MODUL     : Skema Database SQLite, Migrasi Aman & Helper Inti
+ * 📝 RINGKASAN : Menginisialisasi driver SQLite (Node.js/Deno), membuat 18 tabel
+ *                utama beserta migrasi kolom otomatis, dan menyediakan fungsi
+ *                helper untuk libur kas, toggle grup (/off & /on), serta
+ *                resolusi multi-grup kelas cabang ke kelas induk.
+ * ============================================================================
+ * 🧭 DAFTAR ISI (Gunakan Ctrl+F + kode [01], [02], dst. untuk melompat):
+ *   [01] INISIALISASI DRIVER SQLITE    — Koneksi dbInstance (Deno / Node.js)
+ *   [02] SKEMA 18 TABEL & MIGRASI AMAN — initDatabase
+ *   [03] HELPER MINGGU LIBUR KAS       — getCashHolidayWeeks, setCashHolidayWeek,
+ *                                        removeCashHolidayWeek
+ *   [04] HELPER STATUS GRUP (/off /on) — isGroupDisabled, setGroupDisabled,
+ *                                        setGroupEnabled
+ *   [05] HELPER RESOLUSI MULTI-GRUP    — resolveClassGroupId, getLinkedGroups
+ * ============================================================================
+ */
+
+// #region [01] INISIALISASI DRIVER SQLITE (NODE.JS & DENO)
+// ============================================================================
+// [01] INISIALISASI DRIVER SQLITE (NODE.JS & DENO)
+// ============================================================================
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -7,20 +31,16 @@ const dbPath = process.env.DATABASE_PATH || path.resolve(__dirname, '../database
 
 let dbInstance;
 
-// Cek runtime: Deno, Bun, atau Node.js
+// Cek runtime: Deno atau Node.js
 if (typeof Deno !== 'undefined') {
   // Deno: menggunakan built-in node:sqlite (DatabaseSync)
   const { DatabaseSync } = await import('node:sqlite');
   dbInstance = new DatabaseSync(dbPath);
   dbInstance.exec('PRAGMA busy_timeout = 5000;');
   dbInstance.exec('PRAGMA journal_mode = WAL;');
-  dbInstance.exec('PRAGMA foreign_keys = ON;');
-} else if (typeof process !== 'undefined' && typeof process.versions?.bun !== 'undefined') {
-  // Bun: menggunakan built-in ultra-fast bun:sqlite
-  const { Database } = await import('bun:sqlite');
-  dbInstance = new Database(dbPath);
-  dbInstance.exec('PRAGMA busy_timeout = 5000;');
-  dbInstance.exec('PRAGMA journal_mode = WAL;');
+  dbInstance.exec('PRAGMA synchronous = NORMAL;');
+  dbInstance.exec('PRAGMA temp_store = MEMORY;');
+  dbInstance.exec('PRAGMA cache_size = -16000;');
   dbInstance.exec('PRAGMA foreign_keys = ON;');
 } else {
   // Node.js: menggunakan better-sqlite3 atau fallback node:sqlite (Node >= 22.5.0)
@@ -29,6 +49,9 @@ if (typeof Deno !== 'undefined') {
     dbInstance = new Database(dbPath);
     dbInstance.exec('PRAGMA busy_timeout = 5000;');
     dbInstance.exec('PRAGMA journal_mode = WAL;');
+    dbInstance.exec('PRAGMA synchronous = NORMAL;');
+    dbInstance.exec('PRAGMA temp_store = MEMORY;');
+    dbInstance.exec('PRAGMA cache_size = -16000;');
     dbInstance.exec('PRAGMA foreign_keys = ON;');
   } catch (err) {
     try {
@@ -36,6 +59,9 @@ if (typeof Deno !== 'undefined') {
       dbInstance = new DatabaseSync(dbPath);
       dbInstance.exec('PRAGMA busy_timeout = 5000;');
       dbInstance.exec('PRAGMA journal_mode = WAL;');
+      dbInstance.exec('PRAGMA synchronous = NORMAL;');
+      dbInstance.exec('PRAGMA temp_store = MEMORY;');
+      dbInstance.exec('PRAGMA cache_size = -16000;');
       dbInstance.exec('PRAGMA foreign_keys = ON;');
     } catch (_) {
       console.error('\n[FATAL] Gagal menginisialisasi SQLite driver pada runtime Node.js!');
@@ -47,7 +73,23 @@ if (typeof Deno !== 'undefined') {
 }
 
 export const db = dbInstance;
+// #endregion [01]
 
+// #region [02] SKEMA 18 TABEL & MIGRASI AMAN
+// ============================================================================
+// [02] DEFINISI SKEMA 18 TABEL DATABASE & MIGRASI KOLOM OTOMATIS
+// ============================================================================
+
+/**
+ * 📌 [initDatabase] — Inisialisasi seluruh skema 18 tabel SQLite & indeks
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Membuat seluruh tabel aplikasi jika belum ada, mengisi default
+ *              `bot_settings` (rate limit stiker/AI/downloader), serta
+ *              menjalankan migrasi kolom/tabel tambahan secara aman (idempoten).
+ * • Dipakai  : `bot/index.js`, `web/server.js`, `database/seed.js`, dan test suite
+ * • Input    : Tidak ada (menggunakan instance `db` global)
+ * • Output   : void
+ */
 export function initDatabase() {
   db.exec(`
     -- 1. Identitas Grup Kelas
@@ -310,11 +352,34 @@ export function initDatabase() {
           group_id TEXT NOT NULL UNIQUE,
           target_group_id TEXT NOT NULL,
           group_label TEXT,
+          group_name TEXT,
           created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(target_group_id) REFERENCES classes(group_id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_class_groups_target ON class_groups(target_group_id);
     `);
+  } catch (e) {
+    // ignore
+  }
+
+  // Migrasi safe jika kolom group_name belum ada di class_groups
+  try {
+    const cgCols = db.prepare('PRAGMA table_info(class_groups)').all();
+    const hasGroupName = cgCols.some(col => col.name === 'group_name');
+    if (!hasGroupName) {
+      db.exec('ALTER TABLE class_groups ADD COLUMN group_name TEXT;');
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  // Migrasi safe jika kolom group_name belum ada di classes
+  try {
+    const classCols = db.prepare('PRAGMA table_info(classes)').all();
+    const hasGroupName = classCols.some(col => col.name === 'group_name');
+    if (!hasGroupName) {
+      db.exec('ALTER TABLE classes ADD COLUMN group_name TEXT;');
+    }
   } catch (e) {
     // ignore
   }
@@ -370,9 +435,22 @@ export function initDatabase() {
     // ignore
   }
 }
+// #endregion [02]
+
+// #region [03] HELPER MINGGU LIBUR KAS
+// ============================================================================
+// [03] HELPER MINGGU LIBUR KAS (KECUALIKAN MINGGU TERTENTU DARI TAGIHAN)
+// ============================================================================
 
 /**
- * Mengambil daftar nomor minggu libur kas untuk grup/kelas tertentu
+ * 📌 [getCashHolidayWeeks] — Mengambil daftar minggu libur kas kelas
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mengembalikan daftar angka minggu yang ditandai libur agar tidak
+ *              dihitung sebagai tunggakan iuran kas siswa.
+ * • Dipakai  : `bot/modules/cash.js`, `web/src/routes.js`
+ * • Tabel DB : `cash_holiday_weeks`
+ * • Input    : groupId (string JID grup WA — otomatis di-resolve ke kelas induk)
+ * • Output   : number[] (daftar nomor minggu terurut menaik)
  */
 export function getCashHolidayWeeks(groupId) {
   if (!groupId) return [];
@@ -387,7 +465,14 @@ export function getCashHolidayWeeks(groupId) {
 }
 
 /**
- * Menandai minggu kas tertentu sebagai libur
+ * 📌 [setCashHolidayWeek] — Menandai satu minggu kas sebagai minggu libur
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Menyimpan minggu ke-N (1..52) ke `cash_holiday_weeks` secara
+ *              idempoten agar seluruh siswa tidak ditagih pada minggu tersebut.
+ * • Dipakai  : `bot/router.js` (`/kas libur`), `web/src/routes.js`
+ * • Tabel DB : `cash_holiday_weeks`
+ * • Input    : groupId (string), weekNumber (number), createdBy (string|null)
+ * • Output   : void
  */
 export function setCashHolidayWeek(groupId, weekNumber, createdBy = null) {
   if (!groupId || weekNumber === null || weekNumber === undefined) return;
@@ -407,7 +492,13 @@ export function setCashHolidayWeek(groupId, weekNumber, createdBy = null) {
 }
 
 /**
- * Mengaktifkan kembali minggu kas yang sebelumnya libur (masuk)
+ * 📌 [removeCashHolidayWeek] — Menghapus status libur kas pada minggu tertentu
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mengaktifkan kembali minggu ke-N sebagai minggu wajib bayar kas.
+ * • Dipakai  : `bot/router.js` (`/kas masuk`), `web/src/routes.js`
+ * • Tabel DB : `cash_holiday_weeks`
+ * • Input    : groupId (string), weekNumber (number)
+ * • Output   : void
  */
 export function removeCashHolidayWeek(groupId, weekNumber) {
   if (!groupId || weekNumber === null || weekNumber === undefined) return;
@@ -421,9 +512,22 @@ export function removeCashHolidayWeek(groupId, weekNumber) {
     // ignore
   }
 }
+// #endregion [03]
+
+// #region [04] HELPER STATUS GRUP (/off & /on)
+// ============================================================================
+// [04] HELPER STATUS AKTIF / NONAKTIF GRUP (/off DAN /on)
+// ============================================================================
 
 /**
- * Mengecek apakah grup WhatsApp dinonaktifkan (fitur /off)
+ * 📌 [isGroupDisabled] — Mengecek apakah bot sedang dinonaktifkan di grup
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Memeriksa tabel `disabled_groups`; jika aktif nonaktif (/off),
+ *              router bot akan senyap kecuali menerima perintah `/on` Developer.
+ * • Dipakai  : `bot/router.js`
+ * • Tabel DB : `disabled_groups`
+ * • Input    : groupId (string JID grup WA)
+ * • Output   : boolean (`true` jika grup dibisukan/nonaktif)
  */
 export function isGroupDisabled(groupId) {
   if (!groupId) return false;
@@ -436,7 +540,14 @@ export function isGroupDisabled(groupId) {
 }
 
 /**
- * Menonaktifkan respon bot di grup tertentu (/off)
+ * 📌 [setGroupDisabled] — Menonaktifkan respon bot di grup tertentu (/off)
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mendaftarkan grup ke tabel `disabled_groups` dengan waktu &
+ *              identitas pengirim agar bot berhenti merespon di grup tersebut.
+ * • Dipakai  : `bot/router.js` (`/off`)
+ * • Tabel DB : `disabled_groups`
+ * • Input    : groupId (string JID grup WA), disabledBy (string|null)
+ * • Output   : void
  */
 export function setGroupDisabled(groupId, disabledBy = null) {
   if (!groupId) return;
@@ -450,15 +561,35 @@ export function setGroupDisabled(groupId, disabledBy = null) {
 }
 
 /**
- * Mengaktifkan kembali respon bot di grup tertentu (/on)
+ * 📌 [setGroupEnabled] — Mengaktifkan kembali respon bot di grup (/on)
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Menghapus grup dari `disabled_groups` agar bot kembali aktif.
+ * • Dipakai  : `bot/router.js` (`/on`)
+ * • Tabel DB : `disabled_groups`
+ * • Input    : groupId (string JID grup WA)
+ * • Output   : void
  */
 export function setGroupEnabled(groupId) {
   if (!groupId) return;
   db.prepare('DELETE FROM disabled_groups WHERE group_id = ?').run(groupId);
 }
+// #endregion [04]
+
+// #region [05] HELPER RESOLUSI MULTI-GRUP KELAS
+// ============================================================================
+// [05] HELPER RESOLUSI MULTI-GRUP KELAS (GRUP CABANG <-> KELAS INDUK)
+// ============================================================================
 
 /**
- * Resolusi grup WhatsApp ke ID kelas induk jika grup ini berstatus linked group (grup cabang)
+ * 📌 [resolveClassGroupId] — Memetakan grup cabang ke ID kelas induk
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Jika `groupId` berasal dari grup cabang Putra/Putri di tabel
+ *              `class_groups`, mengembalikan `target_group_id` kelas induknya;
+ *              jika bukan cabang, mengembalikan `groupId` apa adanya.
+ * • Dipakai  : Hampir seluruh modul bot & API agar data antar-grup tersinkron
+ * • Tabel DB : `class_groups`
+ * • Input    : groupId (string JID grup WA)
+ * • Output   : string (ID grup kelas induk)
  */
 export function resolveClassGroupId(groupId) {
   if (!groupId) return groupId;
@@ -472,7 +603,14 @@ export function resolveClassGroupId(groupId) {
 }
 
 /**
- * Mengambil seluruh JID grup cabang yang terhubung ke kelas induk tertentu
+ * 📌 [getLinkedGroups] — Mengambil seluruh JID grup cabang milik suatu kelas
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mengembalikan array JID semua grup cabang yang terhubung ke
+ *              kelas induk (dipakai cron PR & pengingat agar terkirim ke semua grup).
+ * • Dipakai  : `bot/modules/assignments.js`, `bot/modules/classes.js`
+ * • Tabel DB : `class_groups`
+ * • Input    : targetGroupId (string JID kelas induk)
+ * • Output   : string[] (daftar JID grup cabang)
  */
 export function getLinkedGroups(targetGroupId) {
   if (!targetGroupId) return [];
@@ -483,5 +621,6 @@ export function getLinkedGroups(targetGroupId) {
     return [];
   }
 }
+// #endregion [05]
 
 export default db;
