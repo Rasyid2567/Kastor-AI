@@ -491,10 +491,29 @@ function cleanAiPrompt(text, botName = 'Kastor AI') {
  * • Output   : string teks pesan trimmed
  */
 export function extractMessageText(msg) {
-  const m = msg.message?.ephemeralMessage?.message || 
-            msg.message?.viewOnceMessage?.message || 
-            msg.message?.viewOnceMessageV2?.message || 
-            msg.message;
+  let m = msg?.message;
+  for (let i = 0; i < 8 && m && typeof m === 'object'; i++) {
+    const next =
+      m.deviceSentMessage?.message ||
+      m.ephemeralMessage?.message ||
+      m.viewOnceMessage?.message ||
+      m.viewOnceMessageV2?.message ||
+      m.viewOnceMessageV2Extension?.message ||
+      m.documentWithCaptionMessage?.message ||
+      m.editedMessage?.message ||
+      m.protocolMessage?.editedMessage ||
+      null;
+    if (next) {
+      m = next;
+      continue;
+    }
+    const normalized = normalizeMessageContent(m);
+    if (normalized && normalized !== m) {
+      m = normalized;
+      continue;
+    }
+    break;
+  }
   return (
     m?.conversation ||
     m?.extendedTextMessage?.text ||
@@ -706,9 +725,15 @@ async function handlePrivateChatMessage(sock, msg, remoteJid, senderJid, text, d
   }
 
   // Menu PM biasa
-  if (text === '/start' || text === '/help') {
+  const lowerText = text.trim().toLowerCase();
+  if (lowerText === '/menu') {
+    await sock.sendMessage(remoteJid, { text: getHelpMenu() }, { quoted: msg });
+    return;
+  }
+
+  if (lowerText === '/start' || lowerText === '/help') {
     await sock.sendMessage(remoteJid, {
-      text: `Halo! Saya adalah sistem bot administrasi kelas.\n${treasurer ? `Anda terdeteksi sebagai *Bendahara Kelas (${treasurer.class_name})*.\nKirimkan rekapan kas via PM ini (format ceklis atau upload file .xlsx), atau ketik \`/keuangan\` untuk melihat saldo.` : 'Untuk interaksi kelas, silakan gunakan bot di dalam grup WhatsApp Anda.'}`
+      text: `Halo! Saya adalah sistem bot administrasi kelas.\n${treasurer ? `Anda terdeteksi sebagai *Bendahara Kelas (${treasurer.class_name})*.\nKirimkan rekapan kas via PM ini (format ceklis atau upload file .xlsx), atau ketik \`/keuangan\` untuk melihat saldo.` : 'Untuk interaksi kelas, silakan gunakan bot di dalam grup WhatsApp Anda atau ketik `/menu` untuk melihat daftar perintah.'}`
     });
     return;
   }
@@ -797,7 +822,7 @@ async function handlePrivateChatMessage(sock, msg, remoteJid, senderJid, text, d
   }
 
   // Video Downloader & Stiker via PM (/tt, /yt, /ig, /fb, /s, /sa)
-  const pmParts = text.split(' ');
+  const pmParts = text.trim().split(/\s+/);
   const pmCmd = pmParts[0].toLowerCase();
   if (['/s', '/sticker', '/sa', '/saudio', '/stikeraudio'].includes(pmCmd)) {
     const pmArgs = text.slice(pmParts[0].length).trim();
@@ -2362,7 +2387,7 @@ export async function routeMessage(sock, msg) {
   // Jika grup dalam status nonaktif (/off), bot HANYA merespon jika Developer mengirim /on (via reaction)
   if (disabled) {
     if (isCmd) {
-      const parts = text.split(' ');
+      const parts = text.trim().split(/\s+/);
       let cmd = parts[0].toLowerCase();
       if (cmd.startsWith('.')) cmd = '/' + cmd.slice(1);
       if (cmd === '/on' && isDev) {
@@ -2376,10 +2401,11 @@ export async function routeMessage(sock, msg) {
   }
 
   if (isCmd) {
-    const parts = text.split(' ');
+    const trimmedText = text.trim();
+    const parts = trimmedText.split(/\s+/);
     let cmd = parts[0].toLowerCase();
     if (cmd.startsWith('.')) cmd = '/' + cmd.slice(1);
-    const args = parts.slice(1).join(' ').trim();
+    const args = trimmedText.slice(parts[0].length).trim();
 
     if (await handleGroupClassAndStudentCommands(sock, msg, groupId, senderJid, cmd, args, devNumber, isDev, startPerf)) return;
     if (await handleGroupScheduleCommands(sock, groupId, senderJid, cmd, args, devNumber)) return;

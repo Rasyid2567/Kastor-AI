@@ -95,7 +95,7 @@ export async function startWhatsAppSocket() {
   const sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: 'silent' }),
+    logger: pino({ level: 'warn' }),
     printQRInTerminal: false,
     syncFullHistory: false,
     browser: ['Ubuntu', 'Chrome', '22.04.4']
@@ -175,15 +175,23 @@ export async function startWhatsAppSocket() {
 // [04] LISTENER PESAN MASUK WHATSAPP (MESSAGES.UPSERT)
 // ============================================================================
   sock.ev.on('messages.upsert', async (m) => {
+    for (const msg of m.messages || []) {
+      const msgKeys = msg?.message ? Object.keys(msg.message).join(',') : 'stub';
+      const preview = msg?.message ? extractMessageText(msg).slice(0, 40).replace(/\s+/g, ' ') : '';
+      if (preview.startsWith('/') || preview.startsWith('.') || m.type !== 'notify' || !msg?.message) {
+        console.log(`[MSG-IN] type=${m.type} jid=${msg?.key?.remoteJid || '?'} fromMe=${!!msg?.key?.fromMe} keys=${msgKeys} text=${JSON.stringify(preview)}`);
+      }
+    }
+
     if (m.type !== 'notify') return;
 
     for (const msg of m.messages) {
       if (!msg.message) continue;
 
-      // Jika pesan dari diri sendiri (fromMe), hanya izinkan jika merupakan perintah '/'
+      // Jika pesan dari diri sendiri (fromMe), izinkan perintah '/' atau '.'
       if (msg.key.fromMe) {
         const text = extractMessageText(msg);
-        if (!text || !text.startsWith('/')) continue;
+        if (!text || (!text.startsWith('/') && !text.startsWith('.'))) continue;
       }
 
       try {
