@@ -27,7 +27,7 @@ import { fileURLToPath } from 'url';
 import { routeMessage, extractMessageText } from './router.js';
 import { setupAssignmentCron } from './modules/assignments.js';
 import { syncWhatsAppGroupMetadata } from './modules/classes.js';
-import { cacheViewOnceMessage } from './modules/secret.js';
+import { attachViewOnceSocketHooks } from './modules/secret.js';
 import { patchWaProtoForAudioSticker } from './lib/audio-sticker.js';
 
 patchWaProtoForAudioSticker();
@@ -111,6 +111,7 @@ export async function startWhatsAppSocket() {
   };
 
   sock.ev.on('creds.update', saveCreds);
+  attachViewOnceSocketHooks(sock);
 // #endregion [01]
 
 // #region [02] EVENT KONEKSI, QR CODE & RECONNECT
@@ -174,11 +175,6 @@ export async function startWhatsAppSocket() {
 // [04] LISTENER PESAN MASUK WHATSAPP (MESSAGES.UPSERT)
 // ============================================================================
   sock.ev.on('messages.upsert', async (m) => {
-    // Simpan payload asli media masuk (baik notify maupun append) & stub View Once sebelum WhatsApp menghapus url/directPath di quotedMessage
-    for (const msg of m.messages || []) {
-      if (msg?.key?.id) cacheViewOnceMessage(msg);
-    }
-
     if (m.type !== 'notify') return;
 
     for (const msg of m.messages) {
