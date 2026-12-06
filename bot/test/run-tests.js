@@ -25,8 +25,14 @@ import {
   deleteFinancialTransaction
 } from '../modules/finance.js';
 import { runDownloaderTests } from './downloader-test.js';
+import { runAudioStickerTests } from './audio-sticker-test.js';
+import { runStickerExifTests } from './sticker-exif-test.js';
+import { runRvoTests } from './rvo-test.js';
 import { getHelpMenu, routeMessage } from '../router.js';
 import {
+  cacheViewOnceMessage,
+  clearViewOnceCache,
+  handleReadViewOnce,
   formatLimitDuration,
   isAuthorizedLimitUser,
   getBotLimitConfig,
@@ -38,9 +44,19 @@ import {
   handleLimitCommand
 } from '../modules/secret.js';
 import assert from 'node:assert';
+import { createBackendServer } from '../../backend/server.js';
 
 console.log('🧪 Memulai Pengujian Fungsional Bot Kelas...\n');
 
+// 0. Nyalakan Backend Server pada port acak untuk pengujian integrasi Bot -> Backend
+process.env.BACKEND_BOT_SECRET = process.env.BACKEND_BOT_SECRET || 'kastor-test-secret';
+const backendServer = createBackendServer();
+await new Promise((resolve) => backendServer.listen(0, '127.0.0.1', resolve));
+const backendAddr = backendServer.address();
+process.env.BACKEND_URL = `http://127.0.0.1:${backendAddr.port}`;
+console.log(`⚙️  [TEST] Backend server aktif di ${process.env.BACKEND_URL}`);
+
+try {
 // 1. Inisialisasi Database & Seeder
 initDatabase();
 seedDefaultClass('120363000000000001@g.us');
@@ -52,12 +68,12 @@ console.log('--- TEST 1: Modul Jadwal Blok ---');
 const week = calculateWeekNumber('2026-07-13', new Date('2026-07-20'));
 console.log(`[PASS] Kalkulasi nomor minggu: ${week} (Ekspektasi: 2)`);
 
-const schedSenin = getScheduleByDay(testGroupId, 'senin');
+const schedSenin = await getScheduleByDay(testGroupId, 'senin');
 console.log(`[PASS] Output jadwal Senin:\n${schedSenin.substring(0, 150)}...\n`);
 
 // 3. Test Modul Kas & Format Ketat PRD
 console.log('--- TEST 2: Modul Kas (Format Ketat PRD) ---');
-const cashRecap = getCashRecap(testGroupId);
+const cashRecap = await getCashRecap(testGroupId);
 console.log(`[PASS] Output /kas di grup:\n${cashRecap.substring(0, 300)}...\n`);
 
 // Verifikasi aturan format ketat PRD:
@@ -80,7 +96,7 @@ if (!holidays.includes(3)) {
 console.log('[PASS] setCashHolidayWeek berhasil menyimpan minggu 3');
 
 // Periksa bahwa getCashRecap otomatis mengecualikan minggu libur
-const recapAfterHoliday = getCashRecap(testGroupId);
+const recapAfterHoliday = await getCashRecap(testGroupId);
 if (recapAfterHoliday.includes('Nikita: Rp5.000')) {
   console.log('[PASS] getCashRecap otomatis mengecualikan minggu libur (tunggakan Nikita berkurang dari Rp10.000 ke Rp5.000)');
 } else {
@@ -88,7 +104,7 @@ if (recapAfterHoliday.includes('Nikita: Rp5.000')) {
 }
 
 // Cek tagihan pribadi (/kas) juga berkurang tanpa membocorkan teks libur
-const billNikita = getStudentCashBill(testGroupId, null, 'Nikita');
+const billNikita = await getStudentCashBill(testGroupId, null, 'Nikita');
 if (billNikita.includes('Kurang : 1 minggu') && billNikita.includes('Tagihan: Rp5.000') && !billNikita.includes('Libur')) {
   console.log('[PASS] getStudentCashBill bersih tanpa teks keterangan libur dan nominal berkurang akurat');
 } else {
@@ -102,7 +118,7 @@ if (holidaysAfterRemove.includes(3)) {
   throw new Error('removeCashHolidayWeek gagal menghapus minggu libur!');
 }
 console.log('[PASS] removeCashHolidayWeek berhasil mengaktifkan kembali minggu 3 (masuk)');
-const recapAfterRemove = getCashRecap(testGroupId);
+const recapAfterRemove = await getCashRecap(testGroupId);
 if (!recapAfterRemove.includes('Nikita: Rp10.000')) {
   throw new Error('Tunggakan Nikita harus kembali ke Rp10.000 setelah minggu libur dihapus!');
 }
@@ -117,18 +133,18 @@ const checklistMsg = `KAS TANGGAL 29 JULI 2026 (MINGGU 4)
 4. nicko✅
 5. nikita`;
 
-const updateResult = parseChecklistText(testGroupId, checklistMsg);
+const updateResult = await parseChecklistText(testGroupId, checklistMsg);
 console.log(`[PASS] Hasil parse teks ceklis:\n${updateResult}\n`);
 
 // 5. Test Modul Tugas
 console.log('--- TEST 4: Modul Tugas (/tugas) ---');
-const addRes = addAssignment(testGroupId, 'Basis Data | 2026-12-01 23:59 | Query JOIN dan Normalisasi 3NF', 'Nicko (Ketua)');
+const addRes = await addAssignment(testGroupId, 'Basis Data | 2026-12-01 23:59 | Query JOIN dan Normalisasi 3NF', 'Nicko (Ketua)');
 console.log(`[PASS] Add Tugas:\n${addRes}\n`);
 if (!addRes.includes('Tugas Berhasil Ditambahkan')) {
   throw new Error('addAssignment harus mengonfirmasi tugas berhasil ditambahkan!');
 }
 
-const prList = getActiveAssignments(testGroupId);
+const prList = await getActiveAssignments(testGroupId);
 console.log(`[PASS] Daftar Tugas Aktif:\n${prList.substring(0, 200)}...\n`);
 if (!prList.includes('DAFTAR TUGAS AKTIF') || !prList.includes('/tugas detail')) {
   throw new Error('Daftar tugas aktif harus menggunakan judul DAFTAR TUGAS AKTIF dan petunjuk /tugas detail!');
@@ -240,12 +256,12 @@ const girlGroup = '120363000000000003@g.us';
 db.prepare('DELETE FROM class_groups WHERE group_id IN (?, ?)').run(boyGroup, girlGroup);
 
 // 8.1 Link grup putra ke kelas utama testGroupId
-const linkBoyRes = linkGroupToClass(boyGroup, testGroupId, 'Khusus Putra');
+const linkBoyRes = await linkGroupToClass(boyGroup, testGroupId, 'Khusus Putra');
 console.log(`[PASS] Link grup putra: ${linkBoyRes.ok} (Ekspektasi: true)`);
 if (!linkBoyRes.ok) throw new Error(`Gagal link grup putra: ${linkBoyRes.message}`);
 
 // 8.2 Link grup putri ke kelas utama testGroupId
-const linkGirlRes = linkGroupToClass(girlGroup, testGroupId, 'Khusus Putri');
+const linkGirlRes = await linkGroupToClass(girlGroup, testGroupId, 'Khusus Putri');
 console.log(`[PASS] Link grup putri: ${linkGirlRes.ok} (Ekspektasi: true)`);
 if (!linkGirlRes.ok) throw new Error(`Gagal link grup putri: ${linkGirlRes.message}`);
 
@@ -259,19 +275,19 @@ if (resolvedBoy !== testGroupId || resolvedGirl !== testGroupId) {
 }
 
 // 8.4 Akses modul dari grup cabang (jadwal, kas, PR)
-const schedFromBoy = getScheduleByDay(boyGroup, 'senin');
+const schedFromBoy = await getScheduleByDay(boyGroup, 'senin');
 console.log(`[PASS] getScheduleToday/getScheduleByDay dari grup putra berhasil memuat jadwal XI RPL C`);
 if (!schedFromBoy.includes('XI RPL C')) {
   throw new Error('Jadwal di grup putra tidak memuat nama kelas induk!');
 }
 
-const prFromBoy = getActiveAssignments(boyGroup);
+const prFromBoy = await getActiveAssignments(boyGroup);
 console.log(`[PASS] getActiveAssignments dari grup putra berhasil memuat PR kelas`);
 if (!prFromBoy.includes('Basis Data')) {
   throw new Error('PR di grup putra tidak tersinkronisasi!');
 }
 
-const cashFromGirl = getCashRecap(girlGroup);
+const cashFromGirl = await getCashRecap(girlGroup);
 console.log(`[PASS] getCashRecap dari grup putri berhasil memuat kas XI RPL C`);
 if (!cashFromGirl.includes('REKAP KAS KELAS XI RPL C')) {
   throw new Error('Kas di grup putri tidak tersinkronisasi!');
@@ -285,7 +301,7 @@ if (!branches.includes(boyGroup) || !branches.includes(girlGroup)) {
 }
 
 // 8.6 listLinkedGroups tampilan teks tanpa emoji mahkota
-const listText = listLinkedGroups(boyGroup);
+const listText = await listLinkedGroups(boyGroup);
 console.log(`[PASS] listLinkedGroups text output valid`);
 if (!listText.includes('Khusus Putra') || !listText.includes('Khusus Putri')) {
   throw new Error('listLinkedGroups tidak menampilkan label grup cabang!');
@@ -295,26 +311,26 @@ if (listText.includes('👑')) {
 }
 
 // 8.6.b Parsing Cerdas /link (Greedy match nama kelas)
-const parsed1 = parseLinkArguments('XI RPL C');
-console.log(`[PASS] parseLinkArguments('XI RPL C'): target="${parsed1.targetIdentifier}", label="${parsed1.groupLabel}"`);
+const parsed1 = await parseLinkArguments('XI RPL C');
+console.log(`[PASS] await parseLinkArguments('XI RPL C'): target="${parsed1.targetIdentifier}", label="${parsed1.groupLabel}"`);
 if (parsed1.targetIdentifier !== 'XI RPL C' || parsed1.groupLabel !== '') {
   throw new Error(`Parsing 'XI RPL C' salah! Target harus 'XI RPL C' tanpa label terpotong.`);
 }
 
-const parsed2 = parseLinkArguments('XI RPL C Khusus Cowok');
-console.log(`[PASS] parseLinkArguments('XI RPL C Khusus Cowok'): target="${parsed2.targetIdentifier}", label="${parsed2.groupLabel}"`);
+const parsed2 = await parseLinkArguments('XI RPL C Khusus Cowok');
+console.log(`[PASS] await parseLinkArguments('XI RPL C Khusus Cowok'): target="${parsed2.targetIdentifier}", label="${parsed2.groupLabel}"`);
 if (parsed2.targetIdentifier !== 'XI RPL C' || parsed2.groupLabel !== 'Khusus Cowok') {
   throw new Error(`Parsing 'XI RPL C Khusus Cowok' salah!`);
 }
 
-const parsed3 = parseLinkArguments('1 Grup Diskusi');
-console.log(`[PASS] parseLinkArguments('1 Grup Diskusi'): target="${parsed3.targetIdentifier}", label="${parsed3.groupLabel}"`);
+const parsed3 = await parseLinkArguments('1 Grup Diskusi');
+console.log(`[PASS] await parseLinkArguments('1 Grup Diskusi'): target="${parsed3.targetIdentifier}", label="${parsed3.groupLabel}"`);
 if (parsed3.targetIdentifier !== '1' || parsed3.groupLabel !== 'Grup Diskusi') {
   throw new Error(`Parsing '1 Grup Diskusi' salah!`);
 }
 
 // 8.6.c Update label penanda grup via updateLinkedGroupLabel
-const updateLabelRes = updateLinkedGroupLabel(boyGroup, 'Grup Cowok Mantap');
+const updateLabelRes = await updateLinkedGroupLabel(boyGroup, 'Grup Cowok Mantap');
 console.log(`[PASS] updateLinkedGroupLabel: ${updateLabelRes.ok} (Ekspektasi: true)`);
 if (!updateLabelRes.ok || updateLabelRes.newLabel !== 'Grup Cowok Mantap') {
   throw new Error('Gagal memperbarui label penanda grup cabang!');
@@ -325,7 +341,7 @@ if (checkDbLabel.group_label !== 'Grup Cowok Mantap') {
 }
 
 // 8.7 Unlink grup putra
-const unlinkBoyRes = unlinkGroup(boyGroup);
+const unlinkBoyRes = await unlinkGroup(boyGroup);
 console.log(`[PASS] Unlink grup putra: ${unlinkBoyRes.ok} (Ekspektasi: true)`);
 if (!unlinkBoyRes.ok) throw new Error('Unlink boy group gagal!');
 
@@ -338,11 +354,11 @@ if (resolvedAfterUnlink !== boyGroup) {
 // 9. Test Modul Rekap Keuangan & Buku Kas (/keuangan, /saldo)
 console.log('\n--- TEST 9: Modul Rekap Keuangan & Buku Kas Kelas ---');
 
-const initSummary = getFinancialSummary(testGroupId);
+const initSummary = await getFinancialSummary(testGroupId);
 console.log(`[PASS] Summary awal: Saldo ${initSummary.current_balance}, Kas Masuk: ${initSummary.all_time.total_cash_income}`);
 
 // 9.1 Tambah Pengeluaran Manual
-const expenseTx = addFinancialTransaction(testGroupId, {
+const expenseTx = await addFinancialTransaction(testGroupId, {
   type: 'EXPENSE',
   amount: 25000,
   description: 'Beli Spidol & Penghapus Whiteboard',
@@ -355,7 +371,7 @@ if (expenseTx.amount !== 25000 || expenseTx.type !== 'EXPENSE') {
 }
 
 // 9.2 Tambah Pemasukan Manual Non-Kas
-const incomeTx = addFinancialTransaction(testGroupId, {
+const incomeTx = await addFinancialTransaction(testGroupId, {
   type: 'INCOME',
   amount: 50000,
   description: 'Hadiah Juara 1 Lomba Kebersihan Kelas',
@@ -365,21 +381,21 @@ const incomeTx = addFinancialTransaction(testGroupId, {
 console.log(`[PASS] Tambah pemasukan non-kas berhasil: ID ${incomeTx.id}, amount ${incomeTx.amount}`);
 
 // 9.3 Cek Summary & Saldo
-const afterSummary = getFinancialSummary(testGroupId);
+const afterSummary = await getFinancialSummary(testGroupId);
 console.log(`[PASS] Saldo setelah transaksi: ${afterSummary.current_balance} (Ekspektasi: ${initSummary.current_balance + 25000})`);
 if (afterSummary.current_balance !== initSummary.current_balance + 25000) {
   throw new Error('Kalkulasi saldo bersih setelah transaksi manual salah!');
 }
 
 // 9.4 Cek Laporan WhatsApp Bot
-const botReport = getFormattedFinanceReport(testGroupId);
+const botReport = await getFormattedFinanceReport(testGroupId);
 console.log(`[PASS] Format Laporan WhatsApp Bot valid:\n${botReport.slice(0, 150)}...`);
 if (!botReport.includes('REKAP KEUANGAN') || !botReport.includes('Saldo Kas Saat Ini')) {
   throw new Error('Laporan WhatsApp bot keuangan tidak memuat header/saldo!');
 }
 
 // 9.5 Edit Transaksi
-const updatedTx = updateFinancialTransaction(testGroupId, expenseTx.id, {
+const updatedTx = await updateFinancialTransaction(testGroupId, expenseTx.id, {
   amount: 30000,
   description: 'Beli Spidol, Penghapus & Refill Tinta'
 });
@@ -389,9 +405,9 @@ if (updatedTx.amount !== 30000) {
 }
 
 // 9.6 Hapus Transaksi
-deleteFinancialTransaction(testGroupId, expenseTx.id);
-deleteFinancialTransaction(testGroupId, incomeTx.id);
-const finalSummary = getFinancialSummary(testGroupId);
+await deleteFinancialTransaction(testGroupId, expenseTx.id);
+await deleteFinancialTransaction(testGroupId, incomeTx.id);
+const finalSummary = await getFinancialSummary(testGroupId);
 console.log(`[PASS] Saldo setelah hapus transaksi kembali ke: ${finalSummary.current_balance}`);
 if (finalSummary.current_balance !== initSummary.current_balance) {
   throw new Error('Saldo setelah penghapusan transaksi tidak kembali ke nominal semula!');
@@ -401,7 +417,7 @@ if (finalSummary.current_balance !== initSummary.current_balance) {
 console.log('\n--- TEST 10: Standarisasi Pemisah Pipa (|) & /smeme Parser ---');
 
 // 10.1 /struktur set dengan pemisah pipa '|'
-const structRes1 = setOrganizationPosition(testGroupId, 'Ketua | Rasyid Ridho | @6281200000002', ['6281200000002@s.whatsapp.net']);
+const structRes1 = await setOrganizationPosition(testGroupId, 'Ketua | Rasyid Ridho | @6281200000002', ['6281200000002@s.whatsapp.net']);
 console.log(`[PASS] /struktur set dengan pipa: ${structRes1.text ? 'Berhasil' : 'Gagal'}`);
 const checkStruct1 = db.prepare('SELECT * FROM organization_structures WHERE group_id = ? AND UPPER(position_name) = ?').get(testGroupId, 'KETUA');
 if (!checkStruct1 || checkStruct1.holder_name !== 'Rasyid Ridho') {
@@ -409,7 +425,7 @@ if (!checkStruct1 || checkStruct1.holder_name !== 'Rasyid Ridho') {
 }
 
 // 10.2 /struktur set jabatan multi-kata dengan pemisah pipa '|'
-const structRes2 = setOrganizationPosition(testGroupId, 'Wakil Ketua | Budi Santoso | 081200000003');
+const structRes2 = await setOrganizationPosition(testGroupId, 'Wakil Ketua | Budi Santoso | 081200000003');
 console.log(`[PASS] /struktur set multi-kata dengan pipa: ${structRes2.text ? 'Berhasil' : 'Gagal'}`);
 const checkStruct2 = db.prepare('SELECT * FROM organization_structures WHERE group_id = ? AND UPPER(position_name) = ?').get(testGroupId, 'WAKIL KETUA');
 if (!checkStruct2 || checkStruct2.holder_name !== 'Budi Santoso' || !checkStruct2.phone_number.includes('6281200000003')) {
@@ -606,8 +622,8 @@ const limitDevPhone = '628999111222';
 const limitDevJid = `${limitDevPhone}@s.whatsapp.net`;
 const limitNonDevJid = '628999333444@s.whatsapp.net';
 
-assert.strictEqual(isAuthorizedLimitUser(limitDevJid, null, limitDevPhone), true);
-assert.strictEqual(isAuthorizedLimitUser(limitNonDevJid, null, limitDevPhone), false);
+assert.strictEqual(await isAuthorizedLimitUser(limitDevJid, null, limitDevPhone), true);
+assert.strictEqual(await isAuthorizedLimitUser(limitNonDevJid, null, limitDevPhone), false);
 
 // Test class_roles authorization
 const limitKetuaPhone = '628777777777';
@@ -616,7 +632,7 @@ db.prepare(`
   INSERT OR REPLACE INTO class_roles (group_id, phone_number, role)
   VALUES (?, ?, 'KETUA')
 `).run(testGroupId, limitKetuaJid);
-assert.strictEqual(isAuthorizedLimitUser(limitKetuaJid, testGroupId, limitDevPhone), true);
+assert.strictEqual(await isAuthorizedLimitUser(limitKetuaJid, testGroupId, limitDevPhone), true);
 db.prepare('DELETE FROM class_roles WHERE group_id = ? AND phone_number = ?').run(testGroupId, limitKetuaJid);
 
 // Test web_users authorization
@@ -625,52 +641,52 @@ db.prepare(`
   INSERT OR REPLACE INTO web_users (phone_number, password_hash, role)
   VALUES (?, 'fakehash', 'SEKRETARIS')
 `).run(limitWebPhone);
-assert.strictEqual(isAuthorizedLimitUser(`${limitWebPhone}@s.whatsapp.net`, null, limitDevPhone), true);
+assert.strictEqual(await isAuthorizedLimitUser(`${limitWebPhone}@s.whatsapp.net`, null, limitDevPhone), true);
 db.prepare('DELETE FROM web_users WHERE phone_number = ?').run(limitWebPhone);
 console.log('[PASS] isAuthorizedLimitUser valid: developer, class_roles, dan web_users diizinkan, pihak luar ditolak');
 
 // 3. Persistent config update & retrieval
-updateBotLimitConfig('ai', { window_seconds: 90, enabled: true });
-let limitCfg = getBotLimitConfig();
+await updateBotLimitConfig('ai', { window_seconds: 90, enabled: true });
+let limitCfg = await getBotLimitConfig();
 assert.strictEqual(limitCfg.ai.window_seconds, 90);
 assert.strictEqual(limitCfg.ai.enabled, true);
 
-updateBotLimitConfig('tt', { window_seconds: 45, enabled: true });
-limitCfg = getBotLimitConfig();
+await updateBotLimitConfig('tt', { window_seconds: 45, enabled: true });
+limitCfg = await getBotLimitConfig();
 assert.strictEqual(limitCfg.tt.window_seconds, 45);
 assert.strictEqual(limitCfg.tt.enabled, true);
 
-updateBotLimitConfig('sticker', { window_seconds: 120, enabled: true });
-limitCfg = getBotLimitConfig();
+await updateBotLimitConfig('sticker', { window_seconds: 120, enabled: true });
+limitCfg = await getBotLimitConfig();
 assert.strictEqual(limitCfg.sticker.window_seconds, 120);
 assert.strictEqual(limitCfg.sticker.enabled, true);
 
 // Setting window_seconds to 0 automatically disables the limit
-updateBotLimitConfig('ai', { window_seconds: 0 });
-limitCfg = getBotLimitConfig();
+await updateBotLimitConfig('ai', { window_seconds: 0 });
+limitCfg = await getBotLimitConfig();
 assert.strictEqual(limitCfg.ai.enabled, false);
 assert.strictEqual(limitCfg.ai.window_seconds, 0);
 
 // Restore default limits for ai and tt
-updateBotLimitConfig('ai', { window_seconds: 30, enabled: true });
-updateBotLimitConfig('tt', { window_seconds: 60, enabled: true });
+await updateBotLimitConfig('ai', { window_seconds: 30, enabled: true });
+await updateBotLimitConfig('tt', { window_seconds: 60, enabled: true });
 console.log('[PASS] updateBotLimitConfig persisten tersimpan di bot_settings');
 
 // 4. Per-user cooldown check & reset
-resetAllUserCooldowns();
-assert.strictEqual(checkUserCooldown('ai', 'user_limit_123').allowed, true);
-recordUserCooldown('ai', 'user_limit_123');
-const cdCheck = checkUserCooldown('ai', 'user_limit_123');
+await resetAllUserCooldowns();
+assert.strictEqual((await checkUserCooldown('ai', 'user_limit_123')).allowed, true);
+await recordUserCooldown('ai', 'user_limit_123');
+const cdCheck = await checkUserCooldown('ai', 'user_limit_123');
 assert.strictEqual(cdCheck.allowed, false);
 assert.strictEqual(cdCheck.formatted_remaining, '30d');
 
-clearUserCooldown('ai', 'user_limit_123');
-assert.strictEqual(checkUserCooldown('ai', 'user_limit_123').allowed, true);
+await clearUserCooldown('ai', 'user_limit_123');
+assert.strictEqual((await checkUserCooldown('ai', 'user_limit_123')).allowed, true);
 
-recordUserCooldown('tt', 'user_limit_456');
-assert.strictEqual(checkUserCooldown('tt', 'user_limit_456').allowed, false);
-resetAllUserCooldowns('tt');
-assert.strictEqual(checkUserCooldown('tt', 'user_limit_456').allowed, true);
+await recordUserCooldown('tt', 'user_limit_456');
+assert.strictEqual((await checkUserCooldown('tt', 'user_limit_456')).allowed, false);
+await resetAllUserCooldowns('tt');
+assert.strictEqual((await checkUserCooldown('tt', 'user_limit_456')).allowed, true);
 console.log('[PASS] checkUserCooldown, recordUserCooldown, clearUserCooldown, dan resetAllUserCooldowns lulus');
 
 // 5. handleLimitCommand execution via mock socket
@@ -719,21 +735,21 @@ limitSent = [];
 await handleLimitCommand(mockLimitSock, mockLimitMsg, testGroupId, limitDevJid, 'ai 90', limitDevPhone);
 assert.strictEqual(limitSent.length, 1);
 assert.match(limitSent[0].content.text, /1m 30d/);
-assert.strictEqual(getBotLimitConfig().ai.window_seconds, 90);
+assert.strictEqual((await getBotLimitConfig()).ai.window_seconds, 90);
 
 // 5d. Authorized caller turning limit off
 limitSent = [];
 await handleLimitCommand(mockLimitSock, mockLimitMsg, testGroupId, limitDevJid, 'ai off', limitDevPhone);
 assert.strictEqual(limitSent.length, 1);
 assert.match(limitSent[0].content.text, /dinonaktifkan/i);
-assert.strictEqual(getBotLimitConfig().ai.enabled, false);
+assert.strictEqual((await getBotLimitConfig()).ai.enabled, false);
 
 // 5e. Authorized caller turning limit on
 limitSent = [];
 await handleLimitCommand(mockLimitSock, mockLimitMsg, testGroupId, limitDevJid, 'ai on', limitDevPhone);
 assert.strictEqual(limitSent.length, 1);
 assert.match(limitSent[0].content.text, /diaktifkan/i);
-assert.strictEqual(getBotLimitConfig().ai.enabled, true);
+assert.strictEqual((await getBotLimitConfig()).ai.enabled, true);
 
 // 5e-2. Authorized caller using /limit all [detik] and /limit * [detik]
 limitSent = [];
@@ -741,25 +757,25 @@ await handleLimitCommand(mockLimitSock, mockLimitMsg, testGroupId, limitDevJid, 
 assert.strictEqual(limitSent.length, 1);
 assert.match(limitSent[0].content.text, /Seluruh fitur/i);
 assert.match(limitSent[0].content.text, /1m 15d/);
-assert.strictEqual(getBotLimitConfig().sticker.window_seconds, 75);
-assert.strictEqual(getBotLimitConfig().ai.window_seconds, 75);
-assert.strictEqual(getBotLimitConfig().tt.window_seconds, 75);
+assert.strictEqual((await getBotLimitConfig()).sticker.window_seconds, 75);
+assert.strictEqual((await getBotLimitConfig()).ai.window_seconds, 75);
+assert.strictEqual((await getBotLimitConfig()).tt.window_seconds, 75);
 
 limitSent = [];
 await handleLimitCommand(mockLimitSock, mockLimitMsg, testGroupId, limitDevJid, '* off', limitDevPhone);
 assert.strictEqual(limitSent.length, 1);
 assert.match(limitSent[0].content.text, /dinonaktifkan/i);
-assert.strictEqual(getBotLimitConfig().sticker.enabled, false);
-assert.strictEqual(getBotLimitConfig().ai.enabled, false);
-assert.strictEqual(getBotLimitConfig().tt.enabled, false);
+assert.strictEqual((await getBotLimitConfig()).sticker.enabled, false);
+assert.strictEqual((await getBotLimitConfig()).ai.enabled, false);
+assert.strictEqual((await getBotLimitConfig()).tt.enabled, false);
 
 limitSent = [];
 await handleLimitCommand(mockLimitSock, mockLimitMsg, testGroupId, limitDevJid, 'all on', limitDevPhone);
 assert.strictEqual(limitSent.length, 1);
 assert.match(limitSent[0].content.text, /diaktifkan/i);
-assert.strictEqual(getBotLimitConfig().sticker.enabled, true);
-assert.strictEqual(getBotLimitConfig().ai.enabled, true);
-assert.strictEqual(getBotLimitConfig().tt.enabled, true);
+assert.strictEqual((await getBotLimitConfig()).sticker.enabled, true);
+assert.strictEqual((await getBotLimitConfig()).ai.enabled, true);
+assert.strictEqual((await getBotLimitConfig()).tt.enabled, true);
 
 // 5f. Router dispatch for /limit
 limitSent = [];
@@ -786,7 +802,7 @@ try {
 }
 
 // Reset limit AI back to standard 30s
-updateBotLimitConfig('ai', { window_seconds: 30, enabled: true });
+await updateBotLimitConfig('ai', { window_seconds: 30, enabled: true });
 console.log('[PASS] handleLimitCommand dan router dispatch /limit terverifikasi');
 
 // --- TEST 14: Pembuatan Stiker Aspek Rasio Alami (Horizontal & Vertikal Bebas 1:1) & Resolusi Rendah ---
@@ -857,6 +873,183 @@ assert.strictEqual(mw, '512');
 assert.strictEqual(mh, '288');
 console.log('[PASS] Meme stiker foto 16:9 berhasil dirender tetap horizontal (512x288)');
 
+// 15. Test Fitur /rvo (Cache View Once + Ephemeral Unwrap + Stripped Quoted Recovery)
+console.log('\n--- TEST 15: Modul View Once (/rvo) ---');
+clearViewOnceCache();
+const voMsgId = 'VO_TEST_MSG_001';
+const incomingVoMsg = {
+  key: { id: voMsgId, remoteJid: testGroupId, fromMe: false },
+  message: {
+    viewOnceMessageV2: {
+      message: {
+        imageMessage: {
+          url: 'https://mmg.whatsapp.net/v/t62.7118-24/fake-image',
+          directPath: '/v/t62.7118-24/fake-image',
+          mediaKey: Buffer.from('12345678901234567890123456789012'),
+          caption: 'Rahasia kelas',
+          viewOnce: true
+        }
+      }
+    }
+  }
+};
+assert.strictEqual(cacheViewOnceMessage(incomingVoMsg), true, 'Pesan View Once masuk harus tersimpan di cache');
+
+// Simulasi reply /rvo dalam grup dengan Disappearing Messages (ephemeralMessage) & quotedMessage tanpa url/directPath
+const rvoSentPayloads = [];
+const rvoMockSock = {
+  updateMediaMessage: async () => {},
+  sendMessage: async (jid, payload, opts) => {
+    rvoSentPayloads.push({ jid, payload, opts });
+  }
+};
+const rvoReplyMsg = {
+  key: { id: 'RVO_CMD_001', remoteJid: testGroupId },
+  message: {
+    ephemeralMessage: {
+      message: {
+        extendedTextMessage: {
+          text: '/rvo',
+          contextInfo: {
+            stanzaId: voMsgId,
+            quotedMessage: {
+              imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } // stripped url/directPath seperti WhatsApp terbaru
+            }
+          }
+        }
+      }
+    }
+  }
+};
+const rvoRes1 = await handleReadViewOnce(
+  rvoMockSock,
+  rvoReplyMsg,
+  testGroupId,
+  async (targetMsg) => {
+    assert(targetMsg.message.imageMessage.url, 'Download harus menerima payload lengkap dari cache');
+    return Buffer.from('FAKE_JPG_BYTES');
+  }
+);
+assert.strictEqual(rvoRes1, null, '/rvo harus mengembalikan null saat media berhasil dikirim');
+const rvoMediaPayloads1 = rvoSentPayloads.filter((p) => !p.payload?.react);
+const rvoReacts1 = rvoSentPayloads.filter((p) => p.payload?.react).map((p) => p.payload.react.text);
+assert.strictEqual(rvoMediaPayloads1.length, 1);
+assert.strictEqual(rvoMediaPayloads1[0].payload.caption, 'Rahasia kelas');
+assert(Buffer.isBuffer(rvoMediaPayloads1[0].payload.image));
+assert.deepStrictEqual(rvoReacts1, ['⏳', '✅']);
+console.log('[PASS] /rvo berhasil memulihkan media View Once dari cache saat quotedMessage kehilangan url/directPath + ephemeralMessage');
+
+// Simulasi View Once audio (PTT)
+const voAudioId = 'VO_AUDIO_002';
+assert.strictEqual(cacheViewOnceMessage({
+  key: { id: voAudioId, remoteJid: testGroupId },
+  message: {
+    audioMessage: {
+      directPath: '/v/t62.7117-24/fake-audio',
+      mimetype: 'audio/ogg; codecs=opus',
+      ptt: true,
+      viewOnce: true
+    }
+  }
+}), true);
+const rvoAudioRes = await handleReadViewOnce(
+  rvoMockSock,
+  {
+    key: { id: 'RVO_CMD_002', remoteJid: testGroupId },
+    message: {
+      extendedTextMessage: {
+        text: '/rvo',
+        contextInfo: {
+          stanzaId: voAudioId,
+          quotedMessage: { audioMessage: { viewOnce: true } }
+        }
+      }
+    }
+  },
+  testGroupId,
+  async () => Buffer.from('FAKE_OGG_BYTES')
+);
+assert.strictEqual(rvoAudioRes, null);
+const rvoMediaPayloads2 = rvoSentPayloads.filter((p) => !p.payload?.react);
+assert.strictEqual(rvoMediaPayloads2.length, 2);
+assert.strictEqual(rvoMediaPayloads2[1].payload.ptt, true);
+console.log('[PASS] /rvo mendukung pesan suara (audio/PTT) View Once');
+
+// Simulasi pesan View Once dari perangkat sendiri (deviceSentMessage wrapper)
+const voDeviceId = 'VO_DEVICE_003';
+assert.strictEqual(cacheViewOnceMessage({
+  key: { id: voDeviceId, remoteJid: testGroupId, fromMe: true },
+  message: {
+    deviceSentMessage: {
+      destinationJid: testGroupId,
+      message: {
+        viewOnceMessageV2: {
+          message: {
+            imageMessage: {
+              url: 'https://mmg.whatsapp.net/v/t62.7118-24/device-image',
+              directPath: '/v/t62.7118-24/device-image',
+              mediaKey: Buffer.from('abcdef1234567890abcdef1234567890'),
+              viewOnce: true
+            }
+          }
+        }
+      }
+    }
+  }
+}), true, 'Pesan View Once dalam deviceSentMessage harus tersimpan di cache');
+const rvoDeviceRes = await handleReadViewOnce(
+  rvoMockSock,
+  {
+    key: { id: 'RVO_CMD_004', remoteJid: testGroupId },
+    message: {
+      extendedTextMessage: {
+        text: '/rvo',
+        contextInfo: {
+          stanzaId: voDeviceId,
+          quotedMessage: { imageMessage: { viewOnce: true } }
+        }
+      }
+    }
+  },
+  testGroupId,
+  async (targetMsg) => {
+    assert(targetMsg.message.imageMessage.directPath === '/v/t62.7118-24/device-image');
+    return Buffer.from('FAKE_DEVICE_JPG');
+  }
+);
+assert.strictEqual(rvoDeviceRes, null);
+console.log('[PASS] /rvo mendukung View Once yang dibungkus deviceSentMessage (fromMe / linked device)');
+
+// Simulasi pesan View Once lama yang tidak ada di cache & stripped oleh WhatsApp
+const rvoUncachedRes = await handleReadViewOnce(
+  rvoMockSock,
+  {
+    key: { id: 'RVO_CMD_003', remoteJid: testGroupId },
+    message: {
+      extendedTextMessage: {
+        text: '/rvo',
+        contextInfo: {
+          stanzaId: 'UNKNOWN_OLD_VO_ID',
+          quotedMessage: { imageMessage: { viewOnce: true } }
+        }
+      }
+    }
+  },
+  testGroupId
+);
+assert(typeof rvoUncachedRes === 'string' && rvoUncachedRes.includes('sebelum bot aktif/restart'), 'Pesan gagal harus informatif jika media lama tidak ada di cache');
+clearViewOnceCache();
+console.log('[PASS] /rvo memberi pesan error informatif jika View Once dikirim sebelum bot aktif/restart');
+
+// Test Fitur Audio Sticker (Sound Sticker)
+await runAudioStickerTests();
+
+// Test Fitur Sticker EXIF Metadata ("Made by Kastor AI")
+await runStickerExifTests();
+
+// Test Fitur RVO (Cache 24 Jam, Stub WhatsApp & MediaKey Guard)
+await runRvoTests();
+
 // Bersihkan data uji coba agar tidak mencemari database produksi
 db.prepare('DELETE FROM organization_structures WHERE group_id = ?').run(testGroupId);
 db.prepare('DELETE FROM financial_transactions WHERE group_id = ?').run(testGroupId);
@@ -864,3 +1057,6 @@ db.prepare('DELETE FROM class_groups WHERE target_group_id = ?').run(testGroupId
 db.prepare('DELETE FROM classes WHERE group_id = ?').run(testGroupId);
 
 console.log('\n🎉 SELURUH PENGUJIAN LOGIKA & REGEX BERHASIL!');
+} finally {
+  backendServer.close();
+}
