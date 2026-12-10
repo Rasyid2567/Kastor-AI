@@ -23,7 +23,7 @@ import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWeb
 import qrcode from 'qrcode-terminal';
 import pino from 'pino';
 import path from 'node:path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath } from 'node:url';
 import { routeMessage, extractMessageText } from './router.js';
 import { setupAssignmentCron } from './modules/assignments.js';
 import { syncWhatsAppGroupMetadata } from './modules/classes.js';

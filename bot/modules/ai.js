@@ -1,8 +1,28 @@
-import { execSync } from 'child_process';
-import fs from 'fs';
-import path from 'path';
+/**
+ * ============================================================================
+ * 🗂️ NAMA FILE : bot/modules/ai.js
+ * 📦 MODUL     : Asisten AI Kastor & Ekstraksi Teks Dokumen Tugas
+ * 📝 RINGKASAN : Mendefinisikan kepribadian & format jawaban WhatsApp Kastor AI,
+ *                mengekstrak teks dari lampiran dokumen (PDF, Word, Excel, teks,
+ *                gambar OCR), serta mengirim prompt ke Gemini / Ollama /
+ *                OpenRouter / Groq / Pollinations.
+ * ============================================================================
+ * 🧭 DAFTAR ISI (Gunakan Ctrl+F + kode [01], [02], [03] untuk melompat):
+ *   [01] SYSTEM PROMPT & KEPRIBADIAN AI — SYSTEM_PROMPT
+ *   [02] EKSTRAKSI TEKS DOKUMEN         — extractTextFromDocument
+ *   [03] INTEGRASI MULTI-PROVIDER AI    — callGeminiApi, askAiAssistant
+ * ============================================================================
+ */
+
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import * as xlsx from 'xlsx';
 
+// #region [01] SYSTEM PROMPT & KEPRIBADIAN AI
+// ============================================================================
+// [01] SYSTEM PROMPT & ATURAN FORMAT WHATSAPP KASTOR AI
+// ============================================================================
 const SYSTEM_PROMPT = `Kamu adalah Kastor AI, asisten AI resmi untuk siswa dan pengurus kelas.
 
 IDENTITAS UTAMA:
@@ -24,9 +44,22 @@ PEDOMAN FORMAT JAWABAN (UNTUK WHATSAPP):
    - Jika menulis kode pemrograman, gunakan blok kode yang bersih dan sertakan komentar penjelasan ringkas.
 4. Nada Bicara:
    - Bahasa Indonesia yang santun, akrab, edukatif, suportif, dan solutif.`;
+// #endregion [01]
+
+// #region [02] EKSTRAKSI TEKS DOKUMEN
+// ============================================================================
+// [02] EKSTRAKSI TEKS DOKUMEN (`extractTextFromDocument`)
+// ============================================================================
 
 /**
- * Ekstraksi teks dari berkas dokumen (PDF, Word docx, Excel xlsx/xls, teks biasa, atau gambar)
+ * 📌 [extractTextFromDocument] — Membaca teks dari file dokumen atau gambar
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mengekstrak isi teks dari file teks/kode, Excel (`.xlsx`/`.xls`),
+ *              PDF (`pdftotext`), Word (`.docx` via Python XML), serta gambar
+ *              melalui OCR Tesseract untuk dijadikan bahan rujukan AI.
+ * • Dipakai  : `bot/router.js` (command `/ai`, `/tanya`, atau mention bot)
+ * • Input    : buffer (Buffer), fileName (string), mimetype (string)
+ * • Output   : Promise<string | null>
  */
 export async function extractTextFromDocument(buffer, fileName = '', mimetype = '') {
   if (!buffer || buffer.length === 0) return null;
@@ -119,9 +152,21 @@ except Exception as e:
 
   return null;
 }
+// #endregion [02]
+
+// #region [03] INTEGRASI MULTI-PROVIDER AI
+// ============================================================================
+// [03] INTEGRASI MULTI-PROVIDER AI (`callGeminiApi` & `askAiAssistant`)
+// ============================================================================
 
 /**
- * Pemanggilan langsung ke Google Generative Language API (Gemini)
+ * 📌 [callGeminiApi] — Memanggil Google Gemini API dengan model fallback
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mengirim prompt ke endpoint `generativelanguage.googleapis.com`
+ *              dan otomatis mencoba model cadangan jika model utama gagal.
+ * • Dipakai  : `askAiAssistant`
+ * • Input    : apiKey, model, systemPrompt, finalPrompt
+ * • Output   : Promise<string>
  */
 async function callGeminiApi(apiKey, model, systemPrompt, finalPrompt) {
   const modelsToTry = [
@@ -178,7 +223,14 @@ async function callGeminiApi(apiKey, model, systemPrompt, finalPrompt) {
 }
 
 /**
- * Handle AI mention atau reply di dalam grup / PM
+ * 📌 [askAiAssistant] — Menjawab pertanyaan/dokumen pengguna via AI Assistant
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Menggabungkan prompt pengguna, teks kutipan (*quoted reply*),
+ *              dan isi dokumen lampiran, lalu meneruskannya ke provider AI aktif
+ *              (Gemini, Ollama, Groq/OpenRouter, atau Pollinations gratis).
+ * • Dipakai  : `bot/router.js` (`/ai`, `/tanya`, mention bot) & `web/src/routes.js`
+ * • Input    : userPrompt (string), documentData (object|null), quotedContext (string|null)
+ * • Output   : Promise<string> (jawaban terformat siap kirim)
  */
 export async function askAiAssistant(userPrompt, documentData = null, quotedContext = null) {
   const provider = (process.env.AI_PROVIDER || 'gemini').toLowerCase();
@@ -313,3 +365,4 @@ export async function askAiAssistant(userPrompt, documentData = null, quotedCont
     return `🤖 Maaf, asisten AI sedang mengalami gangguan koneksi (${err.message}).`;
   }
 }
+// #endregion [03]

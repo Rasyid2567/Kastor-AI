@@ -1,10 +1,42 @@
-import { db, getLinkedGroups, resolveClassGroupId, isGroupDisabled } from '../../database/schema.js';
+/**
+ * ============================================================================
+ * 🗂️ NAMA FILE : bot/modules/assignments.js
+ * 📦 MODUL     : Manajemen Tugas/PR, Resolusi Identitas WA & Pengingat Cron
+ * 📝 RINGKASAN : Menyediakan helper konversi LID <-> Nomor HP WhatsApp,
+ *                validasi hak akses Developer & Pengurus Kelas (`isClassAdmin`),
+ *                CRUD Tugas/PR beserta lampiran foto, dan penjadwal pengingat
+ *                tugas otomatis pukul 19:00 WIB ke kelas induk & grup cabang.
+ * ============================================================================
+ * 🧭 DAFTAR ISI (Gunakan Ctrl+F + kode [01], [02], dst. untuk melompat):
+ *   [01] RESOLUSI IDENTITAS WA (LID <-> HP) — resolveLidToPhone, resolvePhoneToLid,
+ *                                             normalizeIndonesianPhone
+ *   [02] VALIDASI HAK AKSES ADMIN/DEV       — isDeveloper, isClassAdmin
+ *   [03] QUERY & CRUD TUGAS/PR + FOTO       — getActiveAssignments, getAllAssignments,
+ *                                             getAssignmentDetail, addAssignment,
+ *                                             completeAssignment, deleteAssignment
+ *   [04] CRON PENGINGAT TUGAS JAM 19:00     — setupAssignmentCron
+ * ============================================================================
+ */
+
+import { backendGet, backendPost, backendDelete } from '../lib/backend-client.js';
 import cron from 'node-cron';
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// #region [01] RESOLUSI IDENTITAS WA (LID <-> HP)
+// ============================================================================
+// [01] RESOLUSI IDENTITAS WHATSAPP (`LID` <-> `NOMOR HP` & NORMALISASI)
+// ============================================================================
 
 /**
- * Resolusi LID ke nomor telepon WhatsApp via data sesi Baileys
+ * 📌 [resolveLidToPhone] — Mengubah ID anonim LID Baileys ke nomor HP asli
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Membaca file reverse mapping sesi Baileys di `auth_info_baileys/`
+ *              untuk mencocokkan pengirim berformat `@lid` dengan nomor HP.
+ * • Dipakai  : `isDeveloper`, `isClassAdmin`, `isWhatsAppAdmin`, `secret.js`, `router.js`
+ * • Input    : lid (string ID `@lid`)
+ * • Output   : string | null (nomor telepon jika ditemukan)
  */
 export function resolveLidToPhone(lid) {
   try {
@@ -18,7 +50,13 @@ export function resolveLidToPhone(lid) {
 }
 
 /**
- * Resolusi nomor telepon ke LID via data sesi Baileys
+ * 📌 [resolvePhoneToLid] — Mengubah nomor telepon WA ke ID LID Baileys
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Membaca file forward mapping di `auth_info_baileys/` agar
+ *              nomor HP dapat dicocokkan dengan peserta grup berformat `@lid`.
+ * • Dipakai  : `isDeveloper`, `isWhatsAppAdmin`, `secret.js`
+ * • Input    : phone (string nomor telepon)
+ * • Output   : string | null (LID jika ditemukan)
  */
 export function resolvePhoneToLid(phone) {
   try {
@@ -32,7 +70,13 @@ export function resolvePhoneToLid(phone) {
 }
 
 /**
- * Normalisasi nomor telepon format Indonesia (08xxx / 8xxx -> 628xxx)
+ * 📌 [normalizeIndonesianPhone] — Menormalkan awalan nomor HP ke format `628...`
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Mengubah awalan `08xxx` atau `8xxx` menjadi `628xxx` tanpa
+ *              karakter non-angka agar konsisten untuk pencocokan JID.
+ * • Dipakai  : `isDeveloper`, `secret.js`, `router.js`
+ * • Input    : num (string nomor HP mentah)
+ * • Output   : string (digit bersih berawalan `62...`)
  */
 export function normalizeIndonesianPhone(num) {
   let clean = (num || '').replace(/[^0-9]/g, '');
@@ -40,9 +84,21 @@ export function normalizeIndonesianPhone(num) {
   else if (clean.startsWith('8')) clean = '62' + clean;
   return clean;
 }
+// #endregion [01]
+
+// #region [02] VALIDASI HAK AKSES ADMIN/DEV
+// ============================================================================
+// [02] VALIDASI HAK AKSES DEVELOPER & ADMIN KELAS (`isDeveloper`, `isClassAdmin`)
+// ============================================================================
 
 /**
- * Validasi apakah pengirim adalah Developer / Superadmin
+ * 📌 [isDeveloper] — Mengecek apakah pengirim terdaftar sebagai Developer Bot
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Membandingkan JID/LID pengirim (termasuk hasil resolusi LID)
+ *              terhadap daftar nomor pada env `DEVELOPER_NUMBER`.
+ * • Dipakai  : `isClassAdmin`, `bot/router.js` (`/off`, `/on`, `/limit`, dll)
+ * • Input    : senderJid (string), devConfig (string daftar nomor dipisah koma)
+ * • Output   : boolean (`true` jika pengirim adalah Developer)
  */
 export function isDeveloper(senderJid, devConfig = process.env.DEVELOPER_NUMBER) {
   if (!devConfig || !senderJid) return false;
@@ -80,236 +136,93 @@ export function isDeveloper(senderJid, devConfig = process.env.DEVELOPER_NUMBER)
 }
 
 /**
- * Validasi apakah nomor pengirim adalah admin (Ketua / Sekretaris / Developer)
+ * 📌 [isClassAdmin] — Mengecek apakah pengirim adalah Admin Kelas di bot
+ * ----------------------------------------------------------------------------
+ * • Kegunaan : Memastikan pengirim berstatus Developer atau terdaftar sebagai
+ *              `KETUA` / `SEKRETARIS` di tabel `class_roles` kelas tersebut.
+ * • Dipakai  : `bot/router.js` (perintah kelola siswa, jadwal, tugas, struktur)
+ * • Tabel DB : `class_roles`
+ * • Input    : groupId, senderJid, devNumber
+ * • Output   : boolean
  */
-export function isClassAdmin(groupId, senderJid, devNumber) {
+export async function isClassAdmin(groupId, senderJid, devNumber) {
   if (isDeveloper(senderJid, devNumber)) {
     return true;
   }
+  const cleanJid = (senderJid || '').replace(/:.*@/, '@');
+  const resolvedPhone = cleanJid.endsWith('@lid') ? (resolveLidToPhone(cleanJid) || '') : '';
+  const res = await backendGet('/bot/assignments/auth', { groupId, senderJid, resolvedPhone });
+  return Boolean(res.isClassAdmin);
+}
+// #endregion [02]
 
-  groupId = resolveClassGroupId(groupId);
-  const cleanJid = senderJid.replace(/:.*@/, '@');
-  const role = db.prepare(`
-    SELECT role FROM class_roles 
-    WHERE group_id = ? AND (phone_number = ? OR phone_number = ?)
-      AND role IN ('KETUA', 'SEKRETARIS')
-  `).get(groupId, cleanJid, senderJid);
+// #region [03] QUERY & CRUD TUGAS/PR + FOTO
+// ============================================================================
+// [03] QUERY & CRUD TUGAS / PR VIA BACKEND API
+// ============================================================================
 
-  if (role) return true;
-
-  if (cleanJid.endsWith('@lid')) {
-    const phone = resolveLidToPhone(cleanJid);
-    if (phone) {
-      const roleByPhone = db.prepare(`
-        SELECT role FROM class_roles 
-        WHERE group_id = ? AND (phone_number LIKE ? OR phone_number = ?)
-          AND role IN ('KETUA', 'SEKRETARIS')
-      `).get(groupId, `%${phone}%`, `${phone}@s.whatsapp.net`);
-      if (roleByPhone) return true;
-    }
-  }
-
-  return false;
+export async function getActiveAssignments(groupId) {
+  const res = await backendGet('/bot/assignments/active', { groupId });
+  return res.text;
 }
 
-/**
- * Menampilkan daftar tugas aktif (/tugas)
- */
-export function getActiveAssignments(groupId) {
-  groupId = resolveClassGroupId(groupId);
-  const items = db.prepare(`
-    SELECT * FROM assignments 
-    WHERE group_id = ? AND is_completed = 0 AND deadline >= datetime('now', 'localtime')
-    ORDER BY deadline ASC
-  `).all(groupId);
-
-  if (items.length === 0) {
-    return `🎉 *Tidak ada tugas aktif!*\nSemua tugas telah selesai atau belum ada tugas baru yang ditambahkan. Gunakan \`/tugas all\` untuk riwayat tugas.`;
-  }
-
-  let text = `📝 *DAFTAR TUGAS AKTIF*\n`;
-  text += `────────────────────────────\n\n`;
-
-  items.forEach(item => {
-    text += `📌 *[ID: \`\`\`${item.id}\`\`\`]* *${item.subject}*\n`;
-    text += `⏰ *Tenggat:* \`\`\`${item.deadline}\`\`\`\n`;
-    text += `📖 *Keterangan:* ${item.description}\n`;
-    text += `👤 *Dibuat oleh:* ${item.created_by}\n\n`;
-  });
-
-  text += `💡 _Ketik \`/tugas detail [id]\` untuk rincian tugas._`;
-  return text;
+export async function getAllAssignments(groupId) {
+  const res = await backendGet('/bot/assignments/all', { groupId });
+  return res.text;
 }
 
-/**
- * Menampilkan seluruh riwayat tugas (/tugas all)
- */
-export function getAllAssignments(groupId) {
-  groupId = resolveClassGroupId(groupId);
-  const items = db.prepare(`
-    SELECT * FROM assignments 
-    WHERE group_id = ? 
-    ORDER BY id DESC LIMIT 20
-  `).all(groupId);
-
-  if (items.length === 0) {
-    return `ℹ️ Belum ada riwayat tugas untuk kelas ini.`;
-  }
-
-  let text = `📚 *SELURUH RIWAYAT TUGAS*\n`;
-  text += `────────────────────────────\n\n`;
-
-  items.forEach(item => {
-    const status = item.is_completed ? '✅ Selesai' : '⏳ Belum Selesai';
-    text += `• *[ID: \`\`\`${item.id}\`\`\`]* ${item.subject} (${status})\n  ⏰ Deadline: ${item.deadline}\n`;
-  });
-
-  return text;
+export async function getAssignmentDetail(groupId, id) {
+  const res = await backendGet('/bot/assignments/detail', { groupId, id });
+  return { text: res.text, imagePath: res.imagePath || null };
 }
 
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const uploadsDir = path.resolve(__dirname, '../../uploads/assignments');
-
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
+export async function addAssignment(groupId, textArgs, creatorName, imageBuffer = null) {
+  const imageBase64 = Buffer.isBuffer(imageBuffer) ? imageBuffer.toString('base64') : null;
+  const res = await backendPost('/bot/assignments', { groupId, textArgs, creatorName, imageBase64 });
+  return res.text;
 }
 
-/**
- * Menampilkan detail tugas (/tugas detail [id])
- */
-export function getAssignmentDetail(groupId, id) {
-  groupId = resolveClassGroupId(groupId);
-  const item = db.prepare('SELECT * FROM assignments WHERE group_id = ? AND id = ?').get(groupId, id);
-  if (!item) {
-    return { text: `⚠️ Tugas dengan ID \`\`\`${id}\`\`\` tidak ditemukan.`, imagePath: null };
-  }
-
-  const status = item.is_completed ? '✅ Selesai' : '⏳ Belum Selesai';
-
-  let text = `📋 *RINCIAN TUGAS [ID: \`\`\`${item.id}\`\`\`]*\n`;
-  text += `────────────────────────────\n`;
-  text += `📖 *Mata Pelajaran:* ${item.subject}\n`;
-  text += `⏰ *Batas Waktu (Deadline):* \`\`\`${item.deadline}\`\`\`\n`;
-  text += `📌 *Status:* ${status}\n`;
-  text += `👤 *Pemberi Tugas:* ${item.created_by}\n`;
-  text += `📝 *Deskripsi / Instruksi:*\n${item.description}\n`;
-  if (item.image_path && fs.existsSync(item.image_path)) {
-    text += `\n🖼️ _(Terdapat lampiran gambar pada tugas ini)_`;
-  }
-
-  return { text, imagePath: (item.image_path && fs.existsSync(item.image_path)) ? item.image_path : null };
+export async function completeAssignment(groupId, id) {
+  const res = await backendPost('/bot/assignments/complete', { groupId, id });
+  return res.text;
 }
 
-/**
- * Menambahkan tugas baru (/tugas add [mapel] | [deadline: YYYY-MM-DD HH:mm] | [keterangan])
- * dengan dukungan lampiran gambar
- */
-export function addAssignment(groupId, textArgs, creatorName, imageBuffer = null) {
-  groupId = resolveClassGroupId(groupId);
-  const parts = textArgs.split('|').map(p => p.trim());
-  if (parts.length < 3) {
-    return `⚠️ Format salah!\nGunakan: \`/tugas add [mapel] | [YYYY-MM-DD HH:mm] | [keterangan]\`\nContoh: \`/tugas add Web | 2026-10-15 23:59 | Bikin Navbar CSS\``;
-  }
-
-  const [subject, deadlineStr, description] = parts;
-
-  // Validasi deadline string
-  const deadlineDate = new Date(deadlineStr);
-  if (isNaN(deadlineDate.getTime())) {
-    return `⚠️ Format tanggal tidak valid. Gunakan format standar: \`YYYY-MM-DD HH:mm\` (Contoh: 2026-10-15 23:59).`;
-  }
-
-  let savedImagePath = null;
-  if (imageBuffer) {
-    const filename = `pr_${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
-    savedImagePath = path.join(uploadsDir, filename);
-    fs.writeFileSync(savedImagePath, imageBuffer);
-  }
-
-  const res = db.prepare(`
-    INSERT INTO assignments (group_id, subject, description, deadline, created_by, is_completed, image_path)
-    VALUES (?, ?, ?, ?, ?, 0, ?)
-  `).run(groupId, subject, description, deadlineStr, creatorName, savedImagePath);
-
-  let successMsg = `✅ *Tugas Berhasil Ditambahkan!*\n• *ID:* \`\`\`${res.lastInsertRowid}\`\`\`\n• *Mapel:* ${subject}\n• *Deadline:* ${deadlineStr}`;
-  if (savedImagePath) {
-    successMsg += `\n🖼️ *Lampiran:* Gambar tersimpan`;
-  }
-  return successMsg;
+export async function deleteAssignment(groupId, id) {
+  const res = await backendDelete('/bot/assignments', { groupId, id });
+  return res.text;
 }
+// #endregion [03]
 
-/**
- * Menandai tugas telah selesai (/tugas done [id])
- */
-export function completeAssignment(groupId, id) {
-  groupId = resolveClassGroupId(groupId);
-  const res = db.prepare(`
-    UPDATE assignments SET is_completed = 1 
-    WHERE group_id = ? AND id = ?
-  `).run(groupId, id);
+// #region [04] CRON PENGINGAT TUGAS JAM 19:00
+// ============================================================================
+// [04] SCHEDULER CRON PENGINGAT TUGAS OTOMATIS PUKUL 19:00 WIB
+// ============================================================================
 
-  if (res.changes === 0) {
-    return `⚠️ Tugas dengan ID \`\`\`${id}\`\`\` tidak ditemukan.`;
-  }
-  return `✅ Tugas dengan ID \`\`\`${id}\`\`\` berhasil ditandai sebagai *SELESAI*.`;
-}
-
-/**
- * Menghapus rekaman tugas (/tugas del [id])
- */
-export function deleteAssignment(groupId, id) {
-  groupId = resolveClassGroupId(groupId);
-  const res = db.prepare(`
-    DELETE FROM assignments 
-    WHERE group_id = ? AND id = ?
-  `).run(groupId, id);
-
-  if (res.changes === 0) {
-    return `⚠️ Tugas dengan ID \`\`\`${id}\`\`\` tidak ditemukan.`;
-  }
-  return `🗑️ Tugas dengan ID \`\`\`${id}\`\`\` berhasil dihapus.`;
-}
-
-/**
- * Setup Cron Pengingat PR setiap pukul 19.00 WIB
- * Mengirim pesan ke grup untuk tugas yang deadline <= 24 jam
- */
 export function setupAssignmentCron(sock) {
-  // Cron format: '0 19 * * *' (Pukul 19.00 setiap hari di timezone Asia/Jakarta)
   cron.schedule('0 19 * * *', async () => {
     console.log('[CRON] Menjalankan pengecekan pengingat PR pukul 19.00 WIB...');
+    try {
+      const data = await backendGet('/bot/assignments/cron-pending');
+      const reminders = data.reminders || [];
+      for (const r of reminders) {
+        let msg = `⚠️ *PENGINGAT DEADLINE TUGAS (<= 24 JAM)* ⚠️
+`;
+        msg += `Kelas: *${r.className}*
+────────────────────────────
 
-    const classes = db.prepare('SELECT group_id, class_name FROM classes').all();
+`;
+        for (const a of (r.urgentAssignments || [])) {
+          msg += `📌 *${a.subject}*
+`;
+          msg += `⏰ *Batas Waktu:* \`\`\`${a.deadline}\`\`\`
+`;
+          msg += `📝 *Deskripsi:* ${a.description}
 
-    for (const c of classes) {
-      // Cari PR aktif yang deadline dalam kurun waktu 24 jam ke depan
-      const urgentAssignments = db.prepare(`
-        SELECT * FROM assignments 
-        WHERE group_id = ? AND is_completed = 0 
-          AND deadline BETWEEN datetime('now', 'localtime') AND datetime('now', 'localtime', '+24 hours')
-        ORDER BY deadline ASC
-      `).all(c.group_id);
-
-      if (urgentAssignments.length > 0) {
-        let msg = `⚠️ *PENGINGAT DEADLINE TUGAS (<= 24 JAM)* ⚠️\n`;
-        msg += `Kelas: *${c.class_name}*\n────────────────────────────\n\n`;
-
-        urgentAssignments.forEach(a => {
-          msg += `📌 *${a.subject}*\n`;
-          msg += `⏰ *Batas Waktu:* \`\`\`${a.deadline}\`\`\`\n`;
-          msg += `📝 *Deskripsi:* ${a.description}\n\n`;
-        });
-
+`;
+        }
         msg += `Segera selesaikan tugas sebelum batas waktu! 💪`;
 
-        const targetGroups = [c.group_id, ...getLinkedGroups(c.group_id)];
-        for (const targetJid of targetGroups) {
-          if (isGroupDisabled(targetJid)) {
-            continue;
-          }
+        for (const targetJid of (r.targetGroups || [])) {
           try {
             await sock.sendMessage(targetJid, { text: msg });
           } catch (err) {
@@ -317,6 +230,8 @@ export function setupAssignmentCron(sock) {
           }
         }
       }
+    } catch (err) {
+      console.error('[CRON] Gagal mengambil daftar pengingat PR:', err.message);
     }
   }, {
     timezone: process.env.TIMEZONE || 'Asia/Jakarta'
@@ -324,3 +239,4 @@ export function setupAssignmentCron(sock) {
 
   console.log('[CRON] Scheduler pengingat PR pukul 19.00 WIB aktif.');
 }
+// #endregion [04]
