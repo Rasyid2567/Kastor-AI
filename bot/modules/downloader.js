@@ -356,26 +356,86 @@ export async function downloadFacebookSiputzx(url) {
   };
 }
 
- // [downloadViaYtDlp] — Mengunduh video via binary `yt-dlp` (max 720p / 75MB)
+export const LONG_VIDEO_DURATION_SEC = 300; // 5 menit
+
+export function extractYouTubeVideoId(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return null;
+  const match = raw.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:[^\s&]*&)?v=|shorts\/|live\/|embed\/|v\/))([a-zA-Z0-9_-]{6,})/);
+  return match ? match[1] : null;
+}
+
+export function buildYtDlpFormatForDuration(durationSeconds) {
+  const maxHeight = (Number.isFinite(durationSeconds) && durationSeconds > LONG_VIDEO_DURATION_SEC)
+    ? 480
+    : 720;
+  return `bestvideo[ext=mp4][vcodec^=avc1][height<=${maxHeight}]+bestaudio[ext=m4a]/best[ext=mp4][vcodec^=avc1][height<=${maxHeight}]/bestvideo[ext=mp4][height<=${maxHeight}]+bestaudio[ext=m4a]/best[ext=mp4][height<=${maxHeight}]/best[ext=mp4]/best`;
+}
+
+async function probeVideoDuration(url, binary, cookieArgs = []) {
+  const ytId = extractYouTubeVideoId(url);
+  if (ytId) {
+    try {
+      const res = await fetch(`https://www.youtube.com/watch?v=${ytId}`, {
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        }
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const m = html.match(/"lengthSeconds":"(\d+)"/);
+        if (m) {
+          const sec = Number(m[1]);
+          if (Number.isFinite(sec) && sec > 0) return sec;
+        }
+      }
+    } catch {}
+  }
+
+  return new Promise((resolve) => {
+    let stdout = '';
+    let settled = false;
+    const proc = spawn(
+      binary,
+      ['--no-playlist', '--no-warnings', '--no-check-formats', '--skip-download', '--print', 'duration', ...cookieArgs, url],
+      { timeout: 15000 }
+    );
+    const killTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { proc.kill('SIGKILL'); } catch {}
+        resolve(null);
+      }
+    }, 15500);
+
+    proc.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    proc.stderr.on('data', () => {});
+    proc.on('error', () => {
+      clearTimeout(killTimer);
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(killTimer);
+      if (settled) return;
+      settled = true;
+      if (code !== 0) return resolve(null);
+      const sec = parseFloat(stdout.trim().split('\n')[0]);
+      resolve(Number.isFinite(sec) && sec > 0 ? sec : null);
+    });
+  });
+}
+
+ // [downloadViaYtDlp] — Mengunduh video via binary `yt-dlp` (max 720p <= 5 menit, max 480p > 5 menit, max 75MB)
 
 export async function downloadViaYtDlp(url, options = {}) {
   const binary = findYtDlpBinary();
   const tempPrefix = path.join(os.tmpdir(), `kastor-dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
   const outputTemplate = `${tempPrefix}.%(ext)s`;
-
-  // Format: Utamakan H.264 (avc1) + AAC MP4 720p agar 100% kompatibel di WhatsApp mobile
-  const formatArg = options.format || 'bestvideo[ext=mp4][vcodec^=avc1][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][vcodec^=avc1][height<=720]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best[ext=mp4]/best';
-  const maxFilesize = options.maxFilesize || '75M';
-
-  const args = [
-    '--no-playlist',
-    '--no-warnings',
-    '--max-filesize', maxFilesize,
-    '-f', formatArg,
-    '--merge-output-format', 'mp4',
-    '--print-json',
-    '-o', outputTemplate
-  ];
 
   const cookieCandidates = [
     process.env.YTDLP_COOKIES_FILE,
@@ -383,16 +443,38 @@ export async function downloadViaYtDlp(url, options = {}) {
     path.join(process.cwd(), 'cookies.txt')
   ].filter(Boolean);
 
+  const cookieArgs = [];
   for (const cookiePath of cookieCandidates) {
     try {
       if (fs.existsSync(cookiePath)) {
-        args.push('--cookies', cookiePath);
+        cookieArgs.push('--cookies', cookiePath);
         break;
       }
     } catch {}
   }
 
-  args.push(url);
+  let formatArg = options.format;
+  if (!formatArg) {
+    const durationSec = options.durationSeconds ?? await probeVideoDuration(url, binary, cookieArgs);
+    if (Number.isFinite(durationSec) && durationSec > LONG_VIDEO_DURATION_SEC) {
+      console.log(`[DL] Video > 5 menit (${Math.round(durationSec)}s), beralih ke resolusi maks 480p`);
+    }
+    formatArg = buildYtDlpFormatForDuration(durationSec);
+  }
+  const maxFilesize = options.maxFilesize || '75M';
+
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--concurrent-fragments', '4',
+    '--max-filesize', maxFilesize,
+    '-f', formatArg,
+    '--merge-output-format', 'mp4',
+    '--print-json',
+    '-o', outputTemplate,
+    ...cookieArgs,
+    url
+  ];
 
   return new Promise((resolve, reject) => {
     let stdoutData = '';

@@ -1,6 +1,7 @@
 import assert from 'assert';
 import {
   findYtDlpBinary,
+  sanitizeYtDlpError,
   extractUrl,
   detectPlatform,
   formatDuration,
@@ -10,7 +11,10 @@ import {
   TIKTOK_REGEX,
   YOUTUBE_REGEX,
   INSTAGRAM_REGEX,
-  FACEBOOK_REGEX
+  FACEBOOK_REGEX,
+  LONG_VIDEO_DURATION_SEC,
+  extractYouTubeVideoId,
+  buildYtDlpFormatForDuration
 } from '../modules/downloader.js';
 
 export function runDownloaderTests() {
@@ -91,6 +95,43 @@ export function runDownloaderTests() {
   assert(capturedReact && capturedReact.content?.react?.text === '⏳', 'safeReact harus mengirim reaction');
   assert(capturedReact.content?.react?.key === mockKey, 'safeReact harus menyertakan message key');
   console.log('[PASS] safeReact mengirim reaction Baileys dengan benar');
+
+  // 7. Test YTDLP_PATH override & sanitizeYtDlpError
+  const prevYtDlpPath = process.env.YTDLP_PATH;
+  process.env.YTDLP_PATH = process.execPath; // File executable yang pasti ada
+  assert.strictEqual(findYtDlpBinary(), process.execPath, 'findYtDlpBinary harus memprioritaskan YTDLP_PATH jika executable');
+  if (prevYtDlpPath === undefined) delete process.env.YTDLP_PATH;
+  else process.env.YTDLP_PATH = prevYtDlpPath;
+
+  const cleanedErr = sanitizeYtDlpError(
+    "/home/syid/.local/lib/python3.14/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3\n  warnings.warn('x')\nERROR: Video unavailable",
+    1
+  );
+  assert(!cleanedErr.includes('RequestsDependencyWarning'), 'sanitizeYtDlpError harus menghapus RequestsDependencyWarning');
+  assert(cleanedErr.includes('ERROR: Video unavailable'), 'sanitizeYtDlpError harus mempertahankan pesan error inti');
+  assert(sanitizeYtDlpError('File is larger than max-filesize', 1).includes('75 MB'));
+  assert(sanitizeYtDlpError('Instagram sent an empty media response', 1).includes('login'));
+  assert(sanitizeYtDlpError('spawn yt-dlp ENOENT', 1).includes('tidak ditemukan'));
+  console.log('[PASS] YTDLP_PATH override & sanitizeYtDlpError valid');
+
+  // 8. Test auto-downgrade ke 480p untuk video > 5 menit (> 300 detik)
+  assert.strictEqual(LONG_VIDEO_DURATION_SEC, 300, 'Batas durasi video panjang harus 300 detik (5 menit)');
+  assert.strictEqual(extractYouTubeVideoId('https://youtu.be/b1ACXHuMmAc?si=EPI'), 'b1ACXHuMmAc');
+  assert.strictEqual(extractYouTubeVideoId('https://www.youtube.com/watch?v=jNQXAC9IVRw&t=10'), 'jNQXAC9IVRw');
+  assert.strictEqual(extractYouTubeVideoId('https://www.youtube.com/shorts/abcd1234efg'), 'abcd1234efg');
+  assert.strictEqual(extractYouTubeVideoId('https://example.com/video'), null);
+
+  for (const shortDur of [null, undefined, 271, 300]) {
+    const fmt = buildYtDlpFormatForDuration(shortDur);
+    assert(fmt.includes('height<=720'), `Durasi ${shortDur}s harus tetap pakai maks 720p`);
+    assert(!fmt.includes('height<=480'), `Durasi ${shortDur}s tidak boleh turun ke 480p`);
+  }
+  for (const longDur of [301, 600]) {
+    const fmt = buildYtDlpFormatForDuration(longDur);
+    assert(fmt.includes('height<=480'), `Durasi ${longDur}s (> 5 menit) harus turun ke maks 480p`);
+    assert(!fmt.includes('height<=720'), `Durasi ${longDur}s tidak boleh pakai 720p`);
+  }
+  console.log('[PASS] Auto-downgrade format ke 480p untuk video > 5 menit valid');
 }
 
 // Jalankan jika dieksekusi langsung
